@@ -3,6 +3,17 @@ name: Dependabot auto-merge
 on:
   pull_request:
     branches: [ develop ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Open Dependabot PR number targeting develop
+        required: true
+        type: string
+
+concurrency:
+  group: dependabot-automerge-${{ github.event.pull_request.number || inputs.pull_request }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -11,17 +22,71 @@ permissions:
 jobs:
   dependabot:
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    timeout-minutes: 5
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.user.login == 'dependabot[bot]'
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Enable auto-merge for minor and patch updates
-        if: steps.metadata.outputs.update-type == 'version-update:semver-minor' || steps.metadata.outputs.update-type == 'version-update:semver-patch'
-        run: gh pr merge --auto --merge "$PR_URL"
+      - name: Validate the current pull request
+        id: pr
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pull_request }}
+        run: |
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::A positive pull request number is required."
+            exit 1
+          fi
+
+          gh api "repos/$GH_REPO/pulls/$PR_NUMBER" > "$RUNNER_TEMP/dependabot-pr.json"
+          if ! jq -e --arg repo "$GH_REPO" '
+            .user.login == "dependabot[bot]" and
+            .state == "open" and .draft == false and
+            .base.ref == "develop" and
+            .base.repo.full_name == $repo and
+            .head.repo.full_name == $repo
+          ' "$RUNNER_TEMP/dependabot-pr.json"; then
+            echo "::error::Only open, non-draft Dependabot PRs from this repository into develop are eligible."
+            exit 1
+          fi
+
+          echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "sha=$(jq -r '.head.sha' "$RUNNER_TEMP/dependabot-pr.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the Dependabot commit
+        env:
+          PR_SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          gh api "repos/$GH_REPO/commits/$PR_SHA" > "$RUNNER_TEMP/dependabot-commit.json"
+          if ! jq -e '
+            .author.login == "dependabot[bot]" and .commit.verification.verified == true
+          ' "$RUNNER_TEMP/dependabot-commit.json"; then
+            echo "::error::The PR head must be a verified Dependabot commit."
+            exit 1
+          fi
+
+      - name: Enable auto-merge for all Dependabot updates
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if gh pr merge "$PR_NUMBER" --auto --merge --match-head-commit "$PR_SHA" \
+              > "$RUNNER_TEMP/automerge.log" 2>&1; then
+              cat "$RUNNER_TEMP/automerge.log"
+              exit 0
+            fi
+
+            cat "$RUNNER_TEMP/automerge.log"
+            if ! grep -Fq 'Pull request is in unstable status' "$RUNNER_TEMP/automerge.log"; then
+              echo "::error::Enabling auto-merge failed; resolve the reported error before retrying."
+              exit 1
+            fi
+            if [[ "$attempt" -lt 5 ]]; then
+              echo "::warning::Mergeability is not ready (attempt $attempt/5); retrying."
+              sleep 15
+            fi
+          done
+
+          echo "::error::Mergeability remained unstable after five attempts. Use workflow_dispatch to retry."
+          exit 1
