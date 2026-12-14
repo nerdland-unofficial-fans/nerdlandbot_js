@@ -118,6 +118,28 @@ npx standard --fix
 
 Husky installs a pre-commit hook through `npm ci` and runs the test command before each commit. CI also runs tests for pushes and pull requests.
 
+### Dependency updates
+
+Dependabot checks npm, Docker, and GitHub Actions dependencies weekly. All verified
+Dependabot updates, including major versions and security updates, are eligible
+for automatic merging into `develop`. Major updates can introduce breaking changes
+that are not covered by the tests.
+
+Branch protection requires `StandardJS` (lint and tests) and `Analyze (javascript)`
+(CodeQL) to pass for every PR into `develop`. The branch must be up to date, and
+conversations must be resolved. Conflicts, failing checks, or an outdated branch
+can still block merging; ask Dependabot to rebase when needed. No human approval
+is required by the current protection rules. CODEOWNERS review requests are
+notifications, not mandatory approvals.
+
+The **Dependabot auto-merge** workflow retries transient mergeability errors. To
+recover an existing PR after a failed run, open the workflow under **Actions**,
+choose **Run workflow** on `develop`, and enter the PR number. Recovery validates
+the current PR and its signed Dependabot head commit before enabling auto-merge;
+it cannot bypass branch protection. Other errors are reported immediately.
+
+This automation does not merge into `main` or change production deployment.
+
 ## Privacy
 
 The bot does not request Discord's Message Content intent and does not inspect regular message contents. It processes slash commands, interactions, member events, presence information, and message metadata required by enabled features. When a ban trap is enabled, it reacts to messages based only on author and channel.
